@@ -3,6 +3,25 @@
 Changes of the Python SDK from 0.16.0 on (earlier versions are listed in the platform
 changelog). The SDK has its own patch numbers; `major.minor` follows the platform release line.
 
+## [0.21.0] – 2026-11-29
+
+### Added
+
+- **Schedules & webhooks:** `Trigger.create(name, command, schedule="0 7 * * 1-5", timezone="Europe/Prague",
+  webhook=True, max_cost="0.20")` saves a job that runs by itself on a schedule (cron with a time zone),
+  when its webhook URL is called, or both. With `sandbox="my-agent"` the command runs in that named
+  sandbox instead (woken up with its files and memory). The answer carries `webhook_url` and, with
+  `signed=True`, `signing_secret` – shown only once. `Trigger.list()`, `Trigger.get(id)`,
+  `Trigger.limits()`, `t.update(...)`, `t.pause()`, `t.resume()`, `t.run()`, `t.runs()`,
+  `t.rotate_secret()`, `t.delete()`. `Trigger.sign(secret, body)` returns the `X-WBX-Signature`
+  value for callers of a signed webhook. Paid plans (feature `triggers`).
+- `job_body` is exported (the REST body of a job, e.g. for `Trigger.create(job=...)`).
+
+### Fixed
+
+- An error response (404 and others) is closed after its body is read; Python 3.14 no longer
+  reports an unclosed `HTTPError` (`ResourceWarning`).
+
 ## [0.20.0] – 2026-11-26
 
 ### Added

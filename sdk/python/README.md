@@ -284,6 +284,37 @@ app.unpublish()                                  # the sandbox stays
 
 Details: https://sandbox.wbx.cz/docs/sandboxes/apps
 
+## Schedules and webhooks
+
+Save a job that runs by itself – on a schedule (cron with a time zone), when its secret webhook
+URL is called, or both. Each run is a normal background job with its log, result files and cost;
+`max_cost` (the limit of one run) is required. With `sandbox="my-agent"` the command runs in that
+named sandbox instead, woken up with its files and memory. Paid plans (`SandboxError` 403
+`feature_disabled` otherwise).
+
+```python
+from wbxsandbox import Trigger
+
+t = Trigger.create("Morning report", "python report.py",
+                   schedule="0 7 * * 1-5", timezone="Europe/Prague",   # weekdays 7:00
+                   webhook=True, signed=True,                          # also on POST to t.webhook_url
+                   max_cost="0.20", max_cost_per_day="2",
+                   save_artifacts=True, env={"API_TOKEN": "…"})
+print(t.next_runs[0], t.webhook_url, t.signing_secret)   # URL and secret are shown only now
+
+# a caller of the signed webhook sends:  X-WBX-Signature: Trigger.sign(t.signing_secret, body)
+run = t.run()                            # one run now → run["job_id"]
+for r in t.runs():
+    print(r["event"], r["status"], r.get("job_id"), (r.get("cost") or {}).get("amount"))
+t.pause(); t.resume(); t.delete()
+```
+
+A run gets `WBX_TRIGGER_ID`, `WBX_TRIGGER_EVENT` (`schedule`, `webhook`, `manual`) and
+`WBX_SCHEDULED_AT`; a webhook's body is in `input/webhook.body` and its headers in
+`input/webhook.json` – never in the command. Treat webhook data as untrusted input.
+
+Details: https://sandbox.wbx.cz/docs/jobs/schedules
+
 ## Versioning
 
 The SDK has its own version. Its `major.minor` follows the platform release line

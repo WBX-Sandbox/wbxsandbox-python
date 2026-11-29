@@ -65,11 +65,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 __all__ = ["Sandbox", "CommandResult", "SandboxError", "ComputerActionError", "Client", "Computer", "Screenshot", "Job", "run_job", "get_job", "list_jobs",
            "Batch", "run_batch", "get_batch", "list_batches", "job_input", "batch_input", "get_budget", "set_budget", "runtimes",
            "compute_preferences", "set_default_compute_class", "wait_jobs", "webhook_secret", "verify_webhook",
-           "receipt_keys", "verify_receipt", "features", "Snapshot", "CloneList", "App"]
+           "receipt_keys", "verify_receipt", "features", "Snapshot", "CloneList", "App", "Trigger", "job_body"]
 
 
 class SandboxError(Exception):
@@ -251,6 +251,8 @@ class Client:
                 raw = e.read().decode(errors="replace")
             except Exception:  # noqa: BLE001 – the body is optional
                 raw = ""
+            finally:
+                e.close()  # the error response holds the connection (ResourceWarning otherwise)
             body: Union[None, dict, str] = raw or None
             msg, code = raw, None
             try:
@@ -1000,6 +1002,175 @@ class App:
             if e.status != 404:
                 raise
         self.domains = [x for x in self.domains if x.get("domain") != domain.lower()]
+
+
+# --------------------------------------------------------------------------- schedules & webhooks
+
+@dataclass
+class Trigger:
+    """A saved job – or a command in a named sandbox – that runs by itself: on a schedule
+    (cron with a time zone), when its webhook URL is called, or both (feature ``triggers``,
+    paid accounts). Each run of a job is a normal background job (log, files, receipt, cost).
+
+        t = Trigger.create("Morning report", "python report.py", schedule="0 7 * * 1-5",
+                           timezone="Europe/Prague", max_cost="0.20", webhook=True)
+        print(t.webhook_url)        # shown only now – store it safely
+        t.run()                     # one run now (a TriggerRun with job_id)
+        t.pause(); t.resume(); t.runs(); t.delete()
+
+    A run gets WBX_TRIGGER_ID, WBX_TRIGGER_EVENT (schedule | webhook | manual), WBX_TRIGGER_RUN and
+    WBX_SCHEDULED_AT; a webhook's body is in input/webhook.body and its headers in input/webhook.json
+    (in a named sandbox: the paths in WBX_WEBHOOK_BODY and WBX_WEBHOOK_FILE) – never in the command.
+    """
+
+    id: str
+    name: str = ""
+    target: str = "job"                 # job | sandbox
+    status: str = ""                    # active | paused | inactive
+    enabled: bool = True
+    schedule: Optional[dict] = None     # {"cron": ..., "timezone": ...}
+    next_runs: List[str] = field(default_factory=list)
+    webhook: Optional[dict] = None      # {"enabled", "signature", "url_prefix"}
+    paused_reason: str = ""
+    inactive_reason: str = ""
+    consecutive_failures: int = 0
+    last_run: Optional[dict] = None
+    webhook_url: str = ""               # only right after create / rotate_secret
+    signing_secret: str = ""            # only right after create / rotate_secret (hmac-sha256)
+    info: Dict = field(default_factory=dict)   # the whole API record
+    _c: Client = field(default=None, repr=False)
+
+    @classmethod
+    def _from(cls, d: dict, c: Client) -> "Trigger":
+        d = d or {}
+        return cls(id=d.get("id", ""), name=d.get("name") or "", target=d.get("target") or "job", status=d.get("status") or "",
+                   enabled=bool(d.get("enabled", True)), schedule=d.get("schedule"), next_runs=list(d.get("next_runs") or []),
+                   webhook=d.get("webhook"), paused_reason=d.get("paused_reason") or "", inactive_reason=d.get("inactive_reason") or "",
+                   consecutive_failures=int(d.get("consecutive_failures") or 0), last_run=d.get("last_run"),
+                   webhook_url=d.get("webhook_url") or "", signing_secret=d.get("signing_secret") or "", info=dict(d), _c=c)
+
+    def _path(self, suffix: str = "") -> str:
+        return f"/v1/triggers/{urllib.parse.quote(self.id, safe='')}{suffix}"
+
+    @classmethod
+    def create(cls, name: str, command: Optional[str] = None, schedule: Optional[str] = None, timezone: str = "UTC",
+               webhook: bool = False, signed: bool = False, max_cost: Union[None, str, float] = None,
+               max_cost_per_day: Union[None, str, float] = None, concurrency: str = "skip",
+               sandbox: Optional[str] = None, job: Optional[dict] = None, enabled: bool = True,
+               url: Optional[str] = None, api_key: Optional[str] = None, **job_kw) -> "Trigger":
+        """Save a trigger.
+
+        schedule: cron (``"0 7 * * 1-5"``, ``"*/30 * * * *"``, ``"@daily"``) in ``timezone`` (IANA).
+        webhook=True creates a secret webhook URL (``webhook_url``, shown only now); signed=True
+        requires an HMAC-SHA256 signature of the body (``signing_secret``, see Trigger.sign).
+        max_cost: price limit of one run in your account's currency – required for jobs.
+
+        What runs: a job built from ``command`` and the keyword arguments of run_job (template,
+        timeout_seconds, env, cwd, artifacts, save_artifacts, internet, allow, compute_class…), or
+        ``job=job_body(...)`` for full control – or, with ``sandbox="my-agent"``, ``command`` in
+        that named sandbox (created on the first run, later woken up with its files and memory;
+        keyword arguments template, cwd and timeout_seconds, at most 3600 s).
+        """
+        body: Dict[str, Any] = {"name": name, "concurrency": concurrency}
+        if not enabled:
+            body["enabled"] = False
+        if schedule:
+            body["schedule"] = {"cron": schedule, "timezone": timezone or "UTC"}
+        if webhook:
+            body["webhook"] = {"enabled": True, "signature": "hmac-sha256" if signed else "none"}
+        if max_cost is not None:
+            body["max_cost"] = str(max_cost)
+        if max_cost_per_day is not None:
+            body["max_cost_per_day"] = str(max_cost_per_day)
+        if sandbox:
+            if not command:
+                raise ValueError("command is required")
+            unknown = set(job_kw) - {"template", "cwd", "timeout_seconds"}
+            if unknown or job is not None:
+                raise ValueError("a sandbox trigger takes only command, template, cwd and timeout_seconds")
+            sb: Dict[str, Any] = {"name": sandbox, "command": command}
+            for k, v in (("template", job_kw.get("template")), ("cwd", job_kw.get("cwd")), ("timeout_s", job_kw.get("timeout_seconds"))):
+                if v:
+                    sb[k] = v
+            body["sandbox"] = sb
+        else:
+            if job is None:
+                if not command:
+                    raise ValueError("command is required (or job=job_body(...))")
+                if "max_cost" in job_kw or "max_cost_eur" in job_kw or "idempotency_key" in job_kw:
+                    raise ValueError("set max_cost on the trigger; idempotency_key is not used (every run is a new job)")
+                job = job_body(command, **job_kw)
+            body["job"] = job
+        c = Client(url, api_key)
+        return cls._from(c.request("POST", "/v1/triggers", body=body), c)
+
+    @classmethod
+    def list(cls, url: Optional[str] = None, api_key: Optional[str] = None) -> List["Trigger"]:
+        """Your triggers (oldest first)."""
+        c = Client(url, api_key)
+        d = c.request("GET", "/v1/triggers") or {}
+        return [cls._from(x, c) for x in d.get("triggers") or []]
+
+    @classmethod
+    def limits(cls, url: Optional[str] = None, api_key: Optional[str] = None) -> dict:
+        """Your plan's limits: ``max_triggers`` and ``min_interval_minutes``."""
+        d = Client(url, api_key).request("GET", "/v1/triggers") or {}
+        return dict(d.get("limits") or {})
+
+    @classmethod
+    def get(cls, trigger_id: str, url: Optional[str] = None, api_key: Optional[str] = None) -> "Trigger":
+        """One trigger with its next five run times."""
+        c = Client(url, api_key)
+        return cls._from(c.request("GET", f"/v1/triggers/{urllib.parse.quote(trigger_id, safe='')}"), c)
+
+    def update(self, **changes) -> "Trigger":
+        """Change fields (the REST names: name, job, sandbox, schedule – None removes it –,
+        webhook, concurrency, max_cost, max_cost_per_day, enabled). A job without ``env`` keeps the
+        stored environment values."""
+        d = self._c.request("PATCH", self._path(), body=changes)
+        new = Trigger._from(d, self._c)
+        self.__dict__.update({k: v for k, v in new.__dict__.items() if k != "_c"})
+        return self
+
+    def pause(self) -> "Trigger":
+        """Stop starting runs (the trigger stays saved)."""
+        return self.update(enabled=False)
+
+    def resume(self) -> "Trigger":
+        """Start running again (also resets the failure counter)."""
+        return self.update(enabled=True)
+
+    def run(self) -> dict:
+        """Start one run now. Returns the run (``id``, ``status``, ``job_id`` or ``sandbox_id``)."""
+        return self._c.request("POST", self._path("/run")) or {}
+
+    def runs(self) -> List[dict]:
+        """The last 50 runs, newest first (status, job_id, cost, error…)."""
+        d = self._c.request("GET", self._path("/runs")) or {}
+        return list(d.get("runs") or [])
+
+    def rotate_secret(self) -> "Trigger":
+        """New webhook URL (and signing secret); the old ones stop working immediately."""
+        new = Trigger._from(self._c.request("POST", self._path("/rotate-secret")), self._c)
+        self.__dict__.update({k: v for k, v in new.__dict__.items() if k != "_c"})
+        return self
+
+    def delete(self) -> None:
+        """Delete the trigger (no error if it is already gone). Jobs of earlier runs stay."""
+        try:
+            self._c.request("DELETE", self._path())
+        except SandboxError as e:
+            if e.status != 404:
+                raise
+
+    @staticmethod
+    def sign(signing_secret: str, body: bytes) -> str:
+        """The X-WBX-Signature header value for a webhook body: ``sha256=<hex HMAC-SHA256>``."""
+        import hashlib
+        import hmac
+        if isinstance(body, str):
+            body = body.encode()
+        return "sha256=" + hmac.new(signing_secret.encode(), body, hashlib.sha256).hexdigest()
 
 
 # --------------------------------------------------------------------------- background jobs
