@@ -65,11 +65,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
-__version__ = "0.21.0"
+__version__ = "0.24.0"
 __all__ = ["Sandbox", "CommandResult", "SandboxError", "ComputerActionError", "Client", "Computer", "Screenshot", "Job", "run_job", "get_job", "list_jobs",
            "Batch", "run_batch", "get_batch", "list_batches", "job_input", "batch_input", "get_budget", "set_budget", "runtimes",
            "compute_preferences", "set_default_compute_class", "wait_jobs", "webhook_secret", "verify_webhook",
-           "receipt_keys", "verify_receipt", "features", "Snapshot", "CloneList", "App", "Trigger", "job_body"]
+           "receipt_keys", "verify_receipt", "features", "list_secrets", "Snapshot", "CloneList", "App", "Trigger", "job_body"]
 
 
 class SandboxError(Exception):
@@ -529,7 +529,7 @@ class Sandbox:
                optimize_for: Optional[str] = None, ip: Optional[str] = None,
                name: Optional[str] = None, on_timeout: Optional[str] = None,
                idle_timeout: Optional[int] = None, keep_days: Optional[int] = None,
-               from_snapshot: Optional[str] = None) -> "Sandbox":
+               from_snapshot: Optional[str] = None, secrets: Optional[List[str]] = None) -> "Sandbox":
         """Create a new sandbox.
 
         template  what is preinstalled ("base" when omitted, "code-interpreter", "browser", "node", ...)
@@ -539,7 +539,11 @@ class Sandbox:
                   Requires the snapshots feature (see features()).
         timeout   lifetime in seconds; extend it any time with set_timeout()
         metadata  your own labels, returned when you list sandboxes
-        env       environment variables for every command in the sandbox (e.g. API keys)
+        env       environment variables for every command in the sandbox
+        secrets   names of your account's secrets (saved in the portal, see list_secrets()), e.g.
+                  ["GITHUB_TOKEN"] – each one becomes the environment variable $NAME, and its value
+                  is replaced by [secret NAME] in command output, files and logs you read back.
+                  Requires the secrets feature (see features()).
         internet  False = no network at all
         allow     only these domains/addresses are reachable, e.g. ["pypi.org", "files.pythonhosted.org"]
         block     additional blocked destinations
@@ -571,6 +575,8 @@ class Sandbox:
                 body["template"] = template
         else:
             body["template"] = template or "base"
+        if secrets:
+            body["secrets"] = list(secrets)
         # ze snapshotu se kopíruje disk (bez reflinku celý) – delší limit než běžný požadavek
         d = c.request("POST", "/v1/sandboxes", body=body,
                       timeout=max(_FROM_SNAPSHOT_TIMEOUT, c.timeout) if from_snapshot else None)
@@ -1346,9 +1352,11 @@ def job_body(command: Optional[str] = None, template: Optional[str] = None, time
              wasm_args: Optional[List[str]] = None, wasm_stdin: Optional[str] = None,
              wasm_memory_mb: Optional[int] = None, depends_on: Optional[List[int]] = None,
              optimize_for: Optional[str] = None, max_cost: Union[None, str, float] = None,
-             webhook_url: Optional[str] = None, ip: Optional[str] = None) -> dict:
+             webhook_url: Optional[str] = None, ip: Optional[str] = None,
+             secrets: Optional[List[str]] = None) -> dict:
     """The REST body of one job (used by run_job and run_batch). max_cost is in your account's
-    billing currency (CZK, EUR or USD); max_cost_eur only works for accounts billed in EUR."""
+    billing currency (CZK, EUR or USD); max_cost_eur only works for accounts billed in EUR.
+    secrets: names of your account's secrets, passed to the job as environment variables."""
     import base64
     body: dict = {}
     if command is not None:
@@ -1363,7 +1371,8 @@ def job_body(command: Optional[str] = None, template: Optional[str] = None, time
         body["retry"] = {"max_attempts": max_attempts, "on": retry_on}
     for k, v in (("artifacts", artifacts), ("required_artifacts", required_artifacts), ("env", env), ("cwd", cwd),
                  ("metadata", metadata), ("idempotency_key", idempotency_key), ("compute_class", compute_class),
-                 ("placement", placement), ("inputs", inputs), ("depends_on", depends_on), ("optimize_for", optimize_for)):
+                 ("placement", placement), ("inputs", inputs), ("depends_on", depends_on), ("optimize_for", optimize_for),
+                 ("secrets", list(secrets or []))):
         if v:
             body[k] = v
     if dependency_cache is not None:
@@ -1409,8 +1418,9 @@ def run_job(command: Optional[str] = None, template: Optional[str] = None, timeo
             url: Optional[str] = None, api_key: Optional[str] = None, **kw) -> Job:
     """Submit a background job and return immediately (see Job).
 
-    Extra keyword arguments: max_cost (price limit in your account's billing currency – preferred over
-    max_cost_eur), compute_class (without it: your account's default), optimize_for, ip (ipv4 | dual | ipv6),
+    Extra keyword arguments: secrets (names of your account's secrets, e.g. ["OPENAI_API_KEY"] – each
+    becomes $NAME in the job and is hidden in its log), max_cost (price limit in your account's billing
+    currency – preferred over max_cost_eur), compute_class (without it: your account's default), optimize_for, ip (ipv4 | dual | ipv6),
     placement, dependency_cache, inputs (job_input(...)),
     runtime ("firecracker" | "wasi"), wasm_module (bytes), wasm_module_input, wasm_args, wasm_stdin,
     wasm_memory_mb. A WebAssembly job needs no command and no template.
@@ -1623,6 +1633,13 @@ def set_default_compute_class(name: str, url: Optional[str] = None, api_key: Opt
     """Set your account's default compute class ("" = global default). Applies only to new sandboxes and
     jobs; running ones keep their class and price. A class you are not allowed to use is refused."""
     return Client(url, api_key).request("PUT", "/v1/compute/preferences", body={"default_compute_class": name})
+
+
+def list_secrets(url: Optional[str] = None, api_key: Optional[str] = None) -> List[dict]:
+    """Names of your account's secrets (never their values): name, description, whether this API key
+    may use it ("allowed") and when it was last used. Secrets are added only in the portal."""
+    data = Client(url, api_key).request("GET", "/v1/secrets")
+    return list((data or {}).get("secrets") or [])
 
 
 def features(url: Optional[str] = None, api_key: Optional[str] = None) -> Dict[str, bool]:

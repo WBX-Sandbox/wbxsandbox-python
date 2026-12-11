@@ -181,6 +181,24 @@ redirects, so the API key never goes to another address.
 Documentation: https://sandbox.wbx.cz/docs · TypeScript SDK: `npm install wbxsandbox`
 (https://sandbox.wbx.cz/docs/sdk/typescript) · Pricing: https://sandbox.wbx.cz/pricing
 
+## Secrets
+
+Save an API token once in the portal (*Secrets*) and pass it by name – the value goes straight
+into the sandbox as `$NAME` and is replaced by `[secret NAME]` in output, files and logs you read
+back. Feature `secrets` (beta, see `features()`).
+
+```python
+from wbxsandbox import Sandbox, run_job, list_secrets
+
+print([s["name"] for s in list_secrets()])            # names only, never values
+sbx = Sandbox.create(secrets=["GITHUB_TOKEN"])
+sbx.run('git clone "https://x-access-token:$GITHUB_TOKEN@github.com/acme/app.git"')
+run_job("python report.py", secrets=["OPENAI_API_KEY"])  # also run_batch items and Trigger.create
+```
+
+Only API keys allowed to use all secrets of a sandbox can run commands or read files in it.
+Retrying a job asks for its secrets again. Details: https://sandbox.wbx.cz/docs/sandboxes/secrets
+
 ## Snapshots and clones
 
 A **snapshot** is a copy of a sandbox disk: installed packages, your files and everything else

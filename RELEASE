@@ -1,3 +1,3 @@
-version: 0.21.0
-commit: 8f532dcc28874fe7ea65d3860937a8f721d3e844
+version: 0.24.0
+commit: ff31aa82eb03a39bfd535cd504edd209163bac0e
 source: sdk/python of the WBX Sandbox platform release above (copied unchanged)

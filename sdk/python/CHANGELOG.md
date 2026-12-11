@@ -3,6 +3,20 @@
 Changes of the Python SDK from 0.16.0 on (earlier versions are listed in the platform
 changelog). The SDK has its own patch numbers; `major.minor` follows the platform release line.
 
+## [0.24.0] – 2026-12-10
+
+### Added
+
+- **Secrets:** `Sandbox.create(secrets=["GITHUB_TOKEN"])`, `run_job(..., secrets=[...])`,
+  `job_body(..., secrets=[...])` (also for `run_batch`) and `Trigger.create(..., secrets=[...])` pass
+  secrets saved in the portal by name. Each becomes the environment variable `$NAME`; its value is
+  replaced by `[secret NAME]` in output you read back. `list_secrets()` returns the names (never the
+  values) and whether your API key may use each one. Feature `secrets` (beta).
+
+### Changed
+
+- The SDK version follows the platform line again (0.24); there are no other changes since 0.21.0.
+
 ## [0.21.0] – 2026-11-29
 
 ### Added
